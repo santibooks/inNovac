@@ -1,0 +1,279 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { useRouter, useParams } from "next/navigation";
+import Link from "next/link";
+import * as XLSX from "xlsx";
+import { createClient } from "@/lib/supabase";
+import type { Area, AttendanceRecord, Profile } from "@/lib/supabase";
+
+type Present = { id: string; full_name: string; scanned_at: string };
+
+export default function AreaDetailPage() {
+  const router = useRouter();
+  const params = useParams<{ areaId: string }>();
+  const supabase = createClient();
+
+  const scannerBoxRef = useRef<HTMLDivElement>(null);
+  const html5QrRef = useRef<any>(null);
+  const busyRef = useRef(false);
+
+  const [adminId, setAdminId] = useState<string | null>(null);
+  const [area, setArea] = useState<Area | null>(null);
+  const [employees, setEmployees] = useState<Profile[]>([]);
+  const [todayPresent, setTodayPresent] = useState<Present[]>([]);
+  const [scanning, setScanning] = useState(false);
+  const [flash, setFlash] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+
+  useEffect(() => {
+    (async () => {
+      const { data: auth } = await supabase.auth.getUser();
+      if (!auth.user) {
+        router.push("/auth/login");
+        return;
+      }
+      setAdminId(auth.user.id);
+
+      const { data: areaData } = await supabase
+        .from("areas")
+        .select("*")
+        .eq("id", params.areaId)
+        .single();
+
+      if (!areaData || areaData.admin_id !== auth.user.id) {
+        setNotFound(true);
+        setLoading(false);
+        return;
+      }
+      setArea(areaData);
+
+      await loadEmployees();
+      await loadToday();
+      setLoading(false);
+    })();
+
+    return () => {
+      stopScanner();
+    };
+  }, [params.areaId]);
+
+  async function loadEmployees() {
+    const { data } = await supabase
+      .from("area_employees")
+      .select("profiles(*)")
+      .eq("area_id", params.areaId);
+    setEmployees((data ?? []).map((r: any) => r.profiles).filter(Boolean));
+  }
+
+  async function loadToday() {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+
+    const { data } = await supabase
+      .from("attendance")
+      .select("employee_id, scanned_at, profiles(full_name)")
+      .eq("area_id", params.areaId)
+      .gte("scanned_at", startOfDay.toISOString())
+      .order("scanned_at", { ascending: false });
+
+    setTodayPresent(
+      (data ?? []).map((r: any) => ({
+        id: r.employee_id,
+        full_name: r.profiles?.full_name ?? "Empleado",
+        scanned_at: r.scanned_at,
+      }))
+    );
+  }
+
+  async function startScanner() {
+    if (!scannerBoxRef.current) return;
+    const { Html5Qrcode } = await import("html5-qrcode");
+    const instance = new Html5Qrcode(scannerBoxRef.current.id);
+    html5QrRef.current = instance;
+    setScanning(true);
+    setFlash(null);
+
+    try {
+      await instance.start(
+        { facingMode: "environment" },
+        { fps: 10, qrbox: 240 },
+        async (decodedText: string) => {
+          if (busyRef.current) return;
+          busyRef.current = true;
+          await handleScan(decodedText);
+          setTimeout(() => {
+            busyRef.current = false;
+          }, 1200);
+        },
+        () => {}
+      );
+    } catch {
+      setFlash({ type: "err", text: "No se pudo acceder a la cámara." });
+      setScanning(false);
+    }
+  }
+
+  async function stopScanner() {
+    const instance = html5QrRef.current;
+    if (instance) {
+      try {
+        await instance.stop();
+        await instance.clear();
+      } catch {}
+    }
+    setScanning(false);
+  }
+
+  async function handleScan(qrText: string) {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const accessToken = sessionData.session?.access_token;
+    if (!accessToken) return;
+
+    const res = await fetch("/api/attendance/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
+      body: JSON.stringify({ qrText, areaId: params.areaId }),
+    });
+    const body = await res.json();
+
+    if (!res.ok) {
+      setFlash({ type: "err", text: body.error ?? "No se pudo registrar." });
+      return;
+    }
+
+    setFlash({ type: "ok", text: `✔ Entrada registrada: ${body.employee.full_name}` });
+    setTodayPresent((p) => [
+      { id: body.employee.id, full_name: body.employee.full_name, scanned_at: new Date().toISOString() },
+      ...p,
+    ]);
+  }
+
+  async function handleExport() {
+    setExporting(true);
+    const { data } = await supabase
+      .from("attendance")
+      .select("scanned_at, profiles(full_name, employee_code)")
+      .eq("area_id", params.areaId)
+      .order("scanned_at", { ascending: false });
+
+    const rows = (data ?? []).map((r: any) => {
+      const d = new Date(r.scanned_at);
+      return {
+        Empleado: r.profiles?.full_name ?? "—",
+        "No. empleado": r.profiles?.employee_code ?? "—",
+        Día: d.getDate(),
+        Mes: d.getMonth() + 1,
+        Año: d.getFullYear(),
+        Hora: d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+      };
+    });
+
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+    worksheet["!cols"] = [{ wch: 24 }, { wch: 14 }, { wch: 6 }, { wch: 6 }, { wch: 6 }, { wch: 12 }];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Asistencia");
+
+    const fileName = `asistencia-${area?.name.replace(/\s+/g, "_") ?? "area"}-${new Date().toISOString().slice(0, 10)}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
+    setExporting(false);
+  }
+
+  if (loading) {
+    return (
+      <div className="shell">
+        <p style={{ color: "var(--ink-soft)" }}>Cargando…</p>
+      </div>
+    );
+  }
+
+  if (notFound || !area) {
+    return (
+      <div className="shell">
+        <p>No se encontró esta área, o no te pertenece.</p>
+        <Link href="/admin" className="btn secondary" style={{ marginTop: 16 }}>
+          Volver a mis áreas
+        </Link>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="topbar">
+        <div className="brand">
+          <span className="mark">QR</span> Quickster
+        </div>
+        <Link href="/admin" className="btn secondary">
+          Mis áreas
+        </Link>
+      </div>
+
+      <div className="shell" style={{ maxWidth: 520 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 6 }}>
+          <h1 style={{ fontSize: 22 }}>{area.name}</h1>
+          <span className="mono badge profesor" style={{ fontSize: 13 }}>
+            Código: {area.join_code}
+          </span>
+        </div>
+        <p style={{ color: "var(--ink-soft)", fontSize: 14, marginBottom: 20 }}>
+          Comparte el código con tus empleados para que se inscriban desde su panel.
+        </p>
+
+        <h2 style={{ fontSize: 18, marginBottom: 10 }}>Escanear entrada</h2>
+
+        {flash && <div className={`flash ${flash.type === "ok" ? "ok" : "err"}`}>{flash.text}</div>}
+
+        <div id="qr-reader" ref={scannerBoxRef} className="scanner-frame" style={{ minHeight: scanning ? "auto" : 0, marginBottom: 14 }} />
+
+        {!scanning ? (
+          <button className="btn" style={{ width: "100%", marginBottom: 28 }} onClick={startScanner}>
+            📷 Activar cámara
+          </button>
+        ) : (
+          <button className="btn secondary" style={{ width: "100%", marginBottom: 28 }} onClick={stopScanner}>
+            Detener cámara
+          </button>
+        )}
+
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+          <h2 style={{ fontSize: 18 }}>Registrados hoy ({todayPresent.length})</h2>
+          <button className="btn secondary" onClick={handleExport} disabled={exporting} style={{ fontSize: 13, padding: "8px 14px" }}>
+            {exporting ? "Generando…" : "⬇ Exportar a Excel"}
+          </button>
+        </div>
+
+        {todayPresent.length === 0 ? (
+          <div className="card empty-state" style={{ marginBottom: 28 }}>Ninguno aún</div>
+        ) : (
+          <div className="card" style={{ marginBottom: 28, padding: 4 }}>
+            {todayPresent.map((p, i) => (
+              <div key={`${p.id}-${i}`} style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)", display: "flex", justifyContent: "space-between" }}>
+                <span>{p.full_name}</span>
+                <span className="mono" style={{ fontSize: 12, color: "var(--ink-soft)" }}>
+                  {new Date(p.scanned_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <h2 style={{ fontSize: 18, marginBottom: 12 }}>Empleados inscritos ({employees.length})</h2>
+        {employees.length === 0 ? (
+          <div className="card empty-state">Nadie se ha inscrito todavía</div>
+        ) : (
+          <div className="card" style={{ padding: 4 }}>
+            {employees.map((e) => (
+              <div key={e.id} style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)", display: "flex", justifyContent: "space-between" }}>
+                <span>{e.full_name}</span>
+                <span className="mono" style={{ fontSize: 12, color: "var(--ink-soft)" }}>{e.employee_code ?? "—"}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
