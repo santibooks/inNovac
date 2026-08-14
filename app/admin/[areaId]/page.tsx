@@ -27,7 +27,8 @@ export default function AreaDetailPage() {
   const [scanning, setScanning] = useState(false);
   const [flash, setFlash] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [loading, setLoading] = useState(true);  const [notFound, setNotFound] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const firstOfMonthStr = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
@@ -101,9 +102,6 @@ export default function AreaDetailPage() {
   async function startScanner() {
     if (!scannerBoxRef.current) return;
 
-    // Crear/desbloquear el audio aquí, en el mismo click del usuario —
-    // los navegadores bloquean el sonido si se crea después, de forma
-    // asíncrona dentro del callback de la cámara.
     if (!audioCtxRef.current) {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (AudioCtx) audioCtxRef.current = new AudioCtx();
