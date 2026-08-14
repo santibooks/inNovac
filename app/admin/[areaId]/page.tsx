@@ -18,6 +18,8 @@ export default function AreaDetailPage() {
   const html5QrRef = useRef<any>(null);
   const busyRef = useRef(false);
 
+  const audioCtxRef = useRef<AudioContext | null>(null);
+
   const [adminId, setAdminId] = useState<string | null>(null);
   const [area, setArea] = useState<Area | null>(null);
   const [employees, setEmployees] = useState<Profile[]>([]);
@@ -25,8 +27,14 @@ export default function AreaDetailPage() {
   const [scanning, setScanning] = useState(false);
   const [flash, setFlash] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
+  const [loading, setLoading] = useState(true);  const [notFound, setNotFound] = useState(false);
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const firstOfMonthStr = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
+    .toISOString()
+    .slice(0, 10);
+  const [dateFrom, setDateFrom] = useState(firstOfMonthStr);
+  const [dateTo, setDateTo] = useState(todayStr);
 
   useEffect(() => {
     (async () => {
@@ -92,6 +100,18 @@ export default function AreaDetailPage() {
 
   async function startScanner() {
     if (!scannerBoxRef.current) return;
+
+    // Crear/desbloquear el audio aquí, en el mismo click del usuario —
+    // los navegadores bloquean el sonido si se crea después, de forma
+    // asíncrona dentro del callback de la cámara.
+    if (!audioCtxRef.current) {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (AudioCtx) audioCtxRef.current = new AudioCtx();
+    }
+    if (audioCtxRef.current?.state === "suspended") {
+      await audioCtxRef.current.resume();
+    }
+
     const { Html5Qrcode } = await import("html5-qrcode");
     const instance = new Html5Qrcode(scannerBoxRef.current.id);
     html5QrRef.current = instance;
@@ -130,8 +150,9 @@ export default function AreaDetailPage() {
   }
 
   function playBeep() {
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
     try {
-      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
       const oscillator = ctx.createOscillator();
       const gain = ctx.createGain();
       oscillator.type = "sine";
@@ -143,7 +164,7 @@ export default function AreaDetailPage() {
       oscillator.start();
       oscillator.stop(ctx.currentTime + 0.18);
     } catch {
-      // el navegador bloqueó el audio; no es crítico
+      // no es crítico si el navegador bloquea el audio
     }
   }
 
@@ -176,8 +197,10 @@ export default function AreaDetailPage() {
     setExporting(true);
     const { data, error } = await supabase
       .from("attendance")
-      .select("scanned_at, profiles!attendance_employee_id_fkey(full_name, employee_code)")
+      .select("scanned_at, scanned_date, profiles!attendance_employee_id_fkey(full_name, employee_code)")
       .eq("area_id", params.areaId)
+      .gte("scanned_date", dateFrom)
+      .lte("scanned_date", dateTo)
       .order("scanned_at", { ascending: false });
 
     if (error) {
@@ -186,6 +209,14 @@ export default function AreaDetailPage() {
       setExporting(false);
       return;
     }
+
+    if (!data || data.length === 0) {
+      alert("No hay entradas registradas en ese rango de fechas para esta área.");
+      setExporting(false);
+      return;
+    }
+
+    const fileName = `asistencia-${area?.name.replace(/\s+/g, "_") ?? "area"}-${dateFrom}_a_${dateTo}.xlsx`;
 
     const rows = (data ?? []).map((r: any) => {
       const d = new Date(r.scanned_at);
@@ -204,7 +235,6 @@ export default function AreaDetailPage() {
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Asistencia");
 
-    const fileName = `asistencia-${area?.name.replace(/\s+/g, "_") ?? "area"}-${new Date().toISOString().slice(0, 10)}.xlsx`;
     XLSX.writeFile(workbook, fileName);
     setExporting(false);
   }
@@ -266,11 +296,63 @@ export default function AreaDetailPage() {
           </button>
         )}
 
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
-          <h2 style={{ fontSize: 18 }}>Registrados hoy ({todayPresent.length})</h2>
-          <button className="btn secondary" onClick={handleExport} disabled={exporting} style={{ fontSize: 13, padding: "8px 14px" }}>
-            {exporting ? "Generando…" : "⬇ Exportar a Excel"}
-          </button>
+        <div style={{ marginBottom: 10 }}>
+          <h2 style={{ fontSize: 18, marginBottom: 10 }}>Registrados hoy ({todayPresent.length})</h2>
+        </div>
+
+        <div className="card" style={{ padding: 14, marginBottom: 14 }}>
+          <div style={{ fontSize: 12, textTransform: "uppercase", letterSpacing: "0.06em", color: "var(--ink-soft)", marginBottom: 10 }}>
+            Exportar rango de fechas
+          </div>
+          <div style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap" }}>
+            <div className="field" style={{ margin: 0, flex: 1, minWidth: 130 }}>
+              <label htmlFor="dateFrom">Desde</label>
+              <input id="dateFrom" type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} />
+            </div>
+            <div className="field" style={{ margin: 0, flex: 1, minWidth: 130 }}>
+              <label htmlFor="dateTo">Hasta</label>
+              <input id="dateTo" type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} />
+            </div>
+            <button className="btn secondary" onClick={handleExport} disabled={exporting} style={{ fontSize: 13, padding: "10px 14px", whiteSpace: "nowrap" }}>
+              {exporting ? "Generando…" : "⬇ Exportar a Excel"}
+            </button>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button
+              type="button"
+              onClick={() => {
+                const d = new Date();
+                const day = d.getDay();
+                const monday = new Date(d);
+                monday.setDate(d.getDate() - ((day + 6) % 7));
+                setDateFrom(monday.toISOString().slice(0, 10));
+                setDateTo(todayStr);
+              }}
+              style={{ fontSize: 12, background: "none", border: "1px solid var(--line)", borderRadius: 20, padding: "4px 10px", cursor: "pointer", color: "var(--ink-soft)" }}
+            >
+              Esta semana
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateFrom(firstOfMonthStr);
+                setDateTo(todayStr);
+              }}
+              style={{ fontSize: 12, background: "none", border: "1px solid var(--line)", borderRadius: 20, padding: "4px 10px", cursor: "pointer", color: "var(--ink-soft)" }}
+            >
+              Este mes
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDateFrom("2020-01-01");
+                setDateTo(todayStr);
+              }}
+              style={{ fontSize: 12, background: "none", border: "1px solid var(--line)", borderRadius: 20, padding: "4px 10px", cursor: "pointer", color: "var(--ink-soft)" }}
+            >
+              Todo
+            </button>
+          </div>
         </div>
 
         {todayPresent.length === 0 ? (
