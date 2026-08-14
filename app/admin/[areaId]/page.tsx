@@ -72,12 +72,14 @@ export default function AreaDetailPage() {
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
 
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("attendance")
-      .select("employee_id, scanned_at, profiles(full_name)")
+      .select("employee_id, scanned_at, profiles!attendance_employee_id_fkey(full_name)")
       .eq("area_id", params.areaId)
       .gte("scanned_at", startOfDay.toISOString())
       .order("scanned_at", { ascending: false });
+
+    if (error) console.error("loadToday error:", error);
 
     setTodayPresent(
       (data ?? []).map((r: any) => ({
@@ -127,6 +129,24 @@ export default function AreaDetailPage() {
     setScanning(false);
   }
 
+  function playBeep() {
+    try {
+      const ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(880, ctx.currentTime);
+      gain.gain.setValueAtTime(0.15, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
+      oscillator.connect(gain);
+      gain.connect(ctx.destination);
+      oscillator.start();
+      oscillator.stop(ctx.currentTime + 0.18);
+    } catch {
+      // el navegador bloqueó el audio; no es crítico
+    }
+  }
+
   async function handleScan(qrText: string) {
     const { data: sessionData } = await supabase.auth.getSession();
     const accessToken = sessionData.session?.access_token;
@@ -145,6 +165,7 @@ export default function AreaDetailPage() {
     }
 
     setFlash({ type: "ok", text: `✔ Entrada registrada: ${body.employee.full_name}` });
+    playBeep();
     setTodayPresent((p) => [
       { id: body.employee.id, full_name: body.employee.full_name, scanned_at: new Date().toISOString() },
       ...p,
@@ -153,11 +174,18 @@ export default function AreaDetailPage() {
 
   async function handleExport() {
     setExporting(true);
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("attendance")
-      .select("scanned_at, profiles(full_name, employee_code)")
+      .select("scanned_at, profiles!attendance_employee_id_fkey(full_name, employee_code)")
       .eq("area_id", params.areaId)
       .order("scanned_at", { ascending: false });
+
+    if (error) {
+      console.error("export error:", error);
+      alert("No se pudo generar el Excel: " + error.message);
+      setExporting(false);
+      return;
+    }
 
     const rows = (data ?? []).map((r: any) => {
       const d = new Date(r.scanned_at);
