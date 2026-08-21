@@ -7,7 +7,7 @@ import * as XLSX from "xlsx";
 import { createClient } from "@/lib/supabase";
 import type { Area, AttendanceRecord, Profile } from "@/lib/supabase";
 
-type Present = { id: string; full_name: string; scanned_at: string };
+type Present = { id: string; full_name: string; scanned_at: string; scanned_out_at: string | null };
 
 export default function AreaDetailPage() {
   const router = useRouter();
@@ -27,8 +27,7 @@ export default function AreaDetailPage() {
   const [scanning, setScanning] = useState(false);
   const [flash, setFlash] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [notFound, setNotFound] = useState(false);
+  const [loading, setLoading] = useState(true);  const [notFound, setNotFound] = useState(false);
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const firstOfMonthStr = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
@@ -83,7 +82,7 @@ export default function AreaDetailPage() {
 
     const { data, error } = await supabase
       .from("attendance")
-      .select("employee_id, scanned_at, profiles!attendance_employee_id_fkey(full_name)")
+      .select("employee_id, scanned_at, scanned_out_at, profiles!attendance_employee_id_fkey(full_name)")
       .eq("area_id", params.areaId)
       .gte("scanned_at", startOfDay.toISOString())
       .order("scanned_at", { ascending: false });
@@ -95,6 +94,7 @@ export default function AreaDetailPage() {
         id: r.employee_id,
         full_name: r.profiles?.full_name ?? "Empleado",
         scanned_at: r.scanned_at,
+        scanned_out_at: r.scanned_out_at,
       }))
     );
   }
@@ -102,6 +102,9 @@ export default function AreaDetailPage() {
   async function startScanner() {
     if (!scannerBoxRef.current) return;
 
+    // Crear/desbloquear el audio aquí, en el mismo click del usuario —
+    // los navegadores bloquean el sonido si se crea después, de forma
+    // asíncrona dentro del callback de la cámara.
     if (!audioCtxRef.current) {
       const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
       if (AudioCtx) audioCtxRef.current = new AudioCtx();
@@ -183,19 +186,31 @@ export default function AreaDetailPage() {
       return;
     }
 
-    setFlash({ type: "ok", text: `✔ Entrada registrada: ${body.employee.full_name}` });
+    const label = body.type === "salida" ? "Salida registrada" : "Entrada registrada";
+    setFlash({ type: "ok", text: `✔ ${label}: ${body.employee.full_name}` });
     playBeep();
-    setTodayPresent((p) => [
-      { id: body.employee.id, full_name: body.employee.full_name, scanned_at: new Date().toISOString() },
-      ...p,
-    ]);
+
+    setTodayPresent((prev) => {
+      if (body.type === "salida") {
+        const withoutIt = prev.filter((p) => p.id !== body.employee.id);
+        const existing = prev.find((p) => p.id === body.employee.id);
+        return [
+          { id: body.employee.id, full_name: body.employee.full_name, scanned_at: existing?.scanned_at ?? new Date().toISOString(), scanned_out_at: new Date().toISOString() },
+          ...withoutIt,
+        ];
+      }
+      return [
+        { id: body.employee.id, full_name: body.employee.full_name, scanned_at: new Date().toISOString(), scanned_out_at: null },
+        ...prev,
+      ];
+    });
   }
 
   async function handleExport() {
     setExporting(true);
     const { data, error } = await supabase
       .from("attendance")
-      .select("scanned_at, scanned_date, profiles!attendance_employee_id_fkey(full_name, employee_code)")
+      .select("scanned_at, scanned_out_at, scanned_date, profiles!attendance_employee_id_fkey(full_name, employee_code)")
       .eq("area_id", params.areaId)
       .gte("scanned_date", dateFrom)
       .lte("scanned_date", dateTo)
@@ -218,18 +233,22 @@ export default function AreaDetailPage() {
 
     const rows = (data ?? []).map((r: any) => {
       const d = new Date(r.scanned_at);
+      const salida = r.scanned_out_at ? new Date(r.scanned_out_at) : null;
       return {
         Empleado: r.profiles?.full_name ?? "—",
         "No. empleado": r.profiles?.employee_code ?? "—",
         Día: d.getDate(),
         Mes: d.getMonth() + 1,
         Año: d.getFullYear(),
-        Hora: d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+        "Hora Entrada": d.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+        "Hora Salida": salida
+          ? salida.toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+          : "—",
       };
     });
 
     const worksheet = XLSX.utils.json_to_sheet(rows);
-    worksheet["!cols"] = [{ wch: 24 }, { wch: 14 }, { wch: 6 }, { wch: 6 }, { wch: 6 }, { wch: 12 }];
+    worksheet["!cols"] = [{ wch: 24 }, { wch: 14 }, { wch: 6 }, { wch: 6 }, { wch: 6 }, { wch: 12 }, { wch: 12 }];
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Asistencia");
 
@@ -278,7 +297,7 @@ export default function AreaDetailPage() {
           Comparte el código con tus empleados para que se inscriban desde su panel.
         </p>
 
-        <h2 style={{ fontSize: 18, marginBottom: 10 }}>Escanear entrada</h2>
+        <h2 style={{ fontSize: 18, marginBottom: 10 }}>Escanear entrada / salida</h2>
 
         {flash && <div className={`flash ${flash.type === "ok" ? "ok" : "err"}`}>{flash.text}</div>}
 
@@ -358,10 +377,15 @@ export default function AreaDetailPage() {
         ) : (
           <div className="card" style={{ marginBottom: 28, padding: 4 }}>
             {todayPresent.map((p, i) => (
-              <div key={`${p.id}-${i}`} style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)", display: "flex", justifyContent: "space-between" }}>
+              <div key={`${p.id}-${i}`} style={{ padding: "10px 14px", borderBottom: "1px solid var(--line)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span>{p.full_name}</span>
-                <span className="mono" style={{ fontSize: 12, color: "var(--ink-soft)" }}>
-                  {new Date(p.scanned_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}
+                <span className="mono" style={{ fontSize: 12, color: "var(--ink-soft)", display: "flex", gap: 10 }}>
+                  <span>→ {new Date(p.scanned_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}</span>
+                  {p.scanned_out_at ? (
+                    <span>← {new Date(p.scanned_out_at).toLocaleTimeString("es-MX", { hour: "2-digit", minute: "2-digit" })}</span>
+                  ) : (
+                    <span style={{ opacity: 0.5 }}>← —</span>
+                  )}
                 </span>
               </div>
             ))}
