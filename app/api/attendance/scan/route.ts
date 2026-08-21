@@ -20,7 +20,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Sesión inválida." }, { status: 401 });
   }
 
-  // Confirmar que quien escanea es el administrador dueño de esta área
   const { data: area } = await supabase
     .from("areas")
     .select("id, name, admin_id")
@@ -34,7 +33,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "No tienes permiso sobre esta área." }, { status: 403 });
   }
 
-  // Validar la firma y vigencia del QR
   const check = verifyQrToken(qrText);
   if (!check.valid || !check.studentId) {
     return NextResponse.json(
@@ -56,7 +54,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Empleado no encontrado." }, { status: 404 });
   }
 
-  // Confirmar que el empleado está inscrito en esta área
   const { data: enrollment } = await admin
     .from("area_employees")
     .select("employee_id")
@@ -72,26 +69,61 @@ export async function POST(req: NextRequest) {
   }
 
   const nowIso = new Date().toISOString();
-  const { error: insertError } = await admin.from("attendance").insert({
-    area_id: areaId,
-    employee_id: employeeProfile.id,
-    scanned_by: userData.user.id,
-    scanned_at: nowIso,
-    scanned_date: nowIso.slice(0, 10),
-  });
+  const today = nowIso.slice(0, 10);
 
-  if (insertError) {
-    if (insertError.code === "23505") {
-      return NextResponse.json(
-        { error: `${employeeProfile.full_name} ya tiene su entrada registrada hoy.` },
-        { status: 409 }
-      );
+  const { data: existing } = await admin
+    .from("attendance")
+    .select("id, scanned_out_at")
+    .eq("area_id", areaId)
+    .eq("employee_id", employeeProfile.id)
+    .eq("scanned_date", today)
+    .maybeSingle();
+
+  if (!existing) {
+    const { error: insertError } = await admin.from("attendance").insert({
+      area_id: areaId,
+      employee_id: employeeProfile.id,
+      scanned_by: userData.user.id,
+      scanned_at: nowIso,
+      scanned_date: today,
+    });
+
+    if (insertError) {
+      if (insertError.code === "23505") {
+        return NextResponse.json(
+          { error: "Alguien más acaba de registrar esta entrada, intenta de nuevo." },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json({ error: "No se pudo registrar la entrada." }, { status: 500 });
     }
-    return NextResponse.json({ error: "No se pudo registrar la asistencia." }, { status: 500 });
+
+    return NextResponse.json({
+      ok: true,
+      type: "entrada",
+      employee: { id: employeeProfile.id, full_name: employeeProfile.full_name },
+    });
   }
 
-  return NextResponse.json({
-    ok: true,
-    employee: { id: employeeProfile.id, full_name: employeeProfile.full_name },
-  });
+  if (!existing.scanned_out_at) {
+    const { error: updateError } = await admin
+      .from("attendance")
+      .update({ scanned_out_at: nowIso })
+      .eq("id", existing.id);
+
+    if (updateError) {
+      return NextResponse.json({ error: "No se pudo registrar la salida." }, { status: 500 });
+    }
+
+    return NextResponse.json({
+      ok: true,
+      type: "salida",
+      employee: { id: employeeProfile.id, full_name: employeeProfile.full_name },
+    });
+  }
+
+  return NextResponse.json(
+    { error: `${employeeProfile.full_name} ya tiene entrada y salida registradas hoy.` },
+    { status: 409 }
+  );
 }
