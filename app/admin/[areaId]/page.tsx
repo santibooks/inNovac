@@ -27,7 +27,9 @@ export default function AreaDetailPage() {
   const [scanning, setScanning] = useState(false);
   const [flash, setFlash] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [loading, setLoading] = useState(true);  const [notFound, setNotFound] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [notFound, setNotFound] = useState(false);
+  const [scanMode, setScanMode] = useState<"entrada" | "salida">("entrada");
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const firstOfMonthStr = new Date(new Date().getFullYear(), new Date().getMonth(), 1)
@@ -127,9 +129,6 @@ export default function AreaDetailPage() {
           if (busyRef.current) return;
           busyRef.current = true;
           await handleScan(decodedText);
-          setTimeout(() => {
-            busyRef.current = false;
-          }, 1200);
         },
         () => {}
       );
@@ -148,22 +147,29 @@ export default function AreaDetailPage() {
       } catch {}
     }
     setScanning(false);
+    busyRef.current = false;
   }
 
   function playBeep() {
     const ctx = audioCtxRef.current;
     if (!ctx) return;
     try {
-      const oscillator = ctx.createOscillator();
-      const gain = ctx.createGain();
-      oscillator.type = "sine";
-      oscillator.frequency.setValueAtTime(880, ctx.currentTime);
-      gain.gain.setValueAtTime(0.15, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.18);
-      oscillator.connect(gain);
-      gain.connect(ctx.destination);
-      oscillator.start();
-      oscillator.stop(ctx.currentTime + 0.18);
+      const playTone = (freq: number, startAt: number, duration: number) => {
+        const oscillator = ctx.createOscillator();
+        const gain = ctx.createGain();
+        oscillator.type = "square";
+        oscillator.frequency.setValueAtTime(freq, ctx.currentTime + startAt);
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime + startAt);
+        gain.gain.exponentialRampToValueAtTime(0.5, ctx.currentTime + startAt + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + startAt + duration);
+        oscillator.connect(gain);
+        gain.connect(ctx.destination);
+        oscillator.start(ctx.currentTime + startAt);
+        oscillator.stop(ctx.currentTime + startAt + duration + 0.02);
+      };
+      // Doble beep, fuerte y agudo — fácil de escuchar en un lugar con ruido
+      playTone(1046, 0, 0.13);
+      playTone(1318, 0.15, 0.16);
     } catch {
       // no es crítico si el navegador bloquea el audio
     }
@@ -172,22 +178,26 @@ export default function AreaDetailPage() {
   async function handleScan(qrText: string) {
     const { data: sessionData } = await supabase.auth.getSession();
     const accessToken = sessionData.session?.access_token;
-    if (!accessToken) return;
+    if (!accessToken) {
+      busyRef.current = false;
+      return;
+    }
 
     const res = await fetch("/api/attendance/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
-      body: JSON.stringify({ qrText, areaId: params.areaId }),
+      body: JSON.stringify({ qrText, areaId: params.areaId, mode: scanMode }),
     });
     const body = await res.json();
 
     if (!res.ok) {
       setFlash({ type: "err", text: body.error ?? "No se pudo registrar." });
+      busyRef.current = false;
       return;
     }
 
     const label = body.type === "salida" ? "Salida registrada" : "Entrada registrada";
-    setFlash({ type: "ok", text: `✔ ${label}: ${body.employee.full_name}` });
+    setFlash({ type: "ok", text: `✔ ${label}: ${body.employee.full_name} — cámara apagada, actívala para el siguiente` });
     playBeep();
 
     setTodayPresent((prev) => {
@@ -204,6 +214,10 @@ export default function AreaDetailPage() {
         ...prev,
       ];
     });
+
+    // Apagar la cámara sola tras un escaneo exitoso, para que no vuelva a
+    // leer el mismo QR por accidente antes de que quiten la credencial.
+    await stopScanner();
   }
 
   async function handleExport() {
@@ -299,13 +313,52 @@ export default function AreaDetailPage() {
 
         <h2 style={{ fontSize: 18, marginBottom: 10 }}>Escanear entrada / salida</h2>
 
+        <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
+          <button
+            type="button"
+            onClick={() => !scanning && setScanMode("entrada")}
+            disabled={scanning}
+            style={{
+              flex: 1,
+              padding: "12px 0",
+              borderRadius: 4,
+              border: scanMode === "entrada" ? "1px solid var(--ink)" : "1px solid var(--line)",
+              background: scanMode === "entrada" ? "var(--ink)" : "transparent",
+              color: scanMode === "entrada" ? "var(--parchment)" : "var(--ink)",
+              fontWeight: 600,
+              cursor: scanning ? "not-allowed" : "pointer",
+              opacity: scanning && scanMode !== "entrada" ? 0.5 : 1,
+            }}
+          >
+            → Registrar Entrada
+          </button>
+          <button
+            type="button"
+            onClick={() => !scanning && setScanMode("salida")}
+            disabled={scanning}
+            style={{
+              flex: 1,
+              padding: "12px 0",
+              borderRadius: 4,
+              border: scanMode === "salida" ? "1px solid var(--ink)" : "1px solid var(--line)",
+              background: scanMode === "salida" ? "var(--ink)" : "transparent",
+              color: scanMode === "salida" ? "var(--parchment)" : "var(--ink)",
+              fontWeight: 600,
+              cursor: scanning ? "not-allowed" : "pointer",
+              opacity: scanning && scanMode !== "salida" ? 0.5 : 1,
+            }}
+          >
+            ← Registrar Salida
+          </button>
+        </div>
+
         {flash && <div className={`flash ${flash.type === "ok" ? "ok" : "err"}`}>{flash.text}</div>}
 
         <div id="qr-reader" ref={scannerBoxRef} className="scanner-frame" style={{ minHeight: scanning ? "auto" : 0, marginBottom: 14 }} />
 
         {!scanning ? (
           <button className="btn" style={{ width: "100%", marginBottom: 28 }} onClick={startScanner}>
-            📷 Activar cámara
+            📷 Activar cámara — modo {scanMode === "entrada" ? "Entrada" : "Salida"}
           </button>
         ) : (
           <button className="btn secondary" style={{ width: "100%", marginBottom: 28 }} onClick={stopScanner}>
