@@ -20,7 +20,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Sesión inválida." }, { status: 401 });
   }
 
-  // Confirmar que quien escanea es el administrador dueño de esta área
   const { data: area } = await supabase
     .from("areas")
     .select("id, name, admin_id")
@@ -34,7 +33,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "No tienes permiso sobre esta área." }, { status: 403 });
   }
 
-  // Validar la firma y vigencia del QR
   const check = verifyQrToken(qrText);
   if (!check.valid || !check.studentId) {
     return NextResponse.json(
@@ -56,7 +54,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Empleado no encontrado." }, { status: 404 });
   }
 
-  // Confirmar que el empleado está inscrito en esta área
   const { data: enrollment } = await admin
     .from("area_employees")
     .select("employee_id")
@@ -71,9 +68,15 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // ¿Ya tiene un registro hoy en esta área?
+  // Usamos la fecha en la zona horaria de México (no la del servidor, que
+  // corre en UTC) para que "hoy" no cambie de golpe a media tarde/noche.
   const nowIso = new Date().toISOString();
-  const today = nowIso.slice(0, 10);
+  const today = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Mexico_City",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 
   const { data: existing } = await admin
     .from("attendance")
